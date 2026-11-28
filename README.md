@@ -37,6 +37,102 @@ The script builds the WASM module via wasm-pack, then compiles the server binary
 
 Open `http://localhost:8080` in Chrome or Edge. `--rdp-target` is where the relay forwards connections — `localhost:3389` if the RDP host is on the same machine, or any reachable address otherwise.
 
+### Listen address (`--bind`)
+
+By default the server listens on all IPv4 interfaces (`0.0.0.0`). `--bind <ip>` (env `IB_BIND`) picks one address instead, IPv4 or IPv6:
+
+```
+./target/release/server --bind 127.0.0.1 --port 8080 --rdp-target <host>:3389
+```
+
+Use `127.0.0.1` when IronBridge sits behind a reverse proxy on the same machine, so it can only be reached through that proxy.
+
+Like the other `IB_*` settings, every option in this README can also be set by environment variable, and the command line wins when both are given. An environment variable is also the safer choice when a deployment runs mixed IronBridge versions: an older version ignores an `IB_*` variable it doesn't know, but refuses to start on an unknown command-line flag. Windows service mode (`--service`) reads the same flags from the service command line and the same environment variables.
+
+## Single sign-on with an external credentials provider
+
+If IronBridge sits behind a front end that already knows who the user is (a portal, an authenticating reverse proxy, a local agent), the browser can get RDP credentials from that front end and connect without the login form. This is off by default; with neither option set, IronBridge behaves exactly as before.
+
+| Option | Env | Default | Effect |
+|---|---|---|---|
+| `--credentials-url <path>` | `IB_CREDENTIALS_URL` | off | Relative, same-origin URL the web client POSTs to for credentials right before each connect and each reconnect |
+| `--credentials-autoconnect` | `IB_CREDENTIALS_AUTOCONNECT` | off | With `--credentials-url`, connect as soon as the page loads, without a click |
+
+```
+./target/release/server --bind 127.0.0.1 --rdp-target <host>:3389 \
+    --credentials-url credentials --credentials-autoconnect
+```
+
+With a credentials URL, the login page hides the username, password and domain fields. Fullscreen, the RemoteApp picker, the settings panel and multi-monitor work as usual. A **Sign in manually** link (`?login=manual`) always gives the normal form, and nothing is fetched on that page.
+
+The URL must be a relative path on the same server, for example `credentials`, `./credentials`, `../auth/rdp` or `/api/rdp-credentials`. It is resolved against the page URL, so mind `--base-path`. The server refuses to start if the URL has a scheme, starts with `//`, or contains `\`, `#`, whitespace or control characters, or is longer than 512 characters. The browser also checks that the resolved URL has the page's origin before every request.
+
+### Request and response contract
+
+```
+POST <credentials-url>                    (same origin as the IronBridge page)
+Accept: application/json
+X-IronBridge-Request: credentials
+Cookie: <whatever the browser holds for this origin>
+
+200 OK
+Cache-Control: no-store
+Content-Type: application/json
+
+{"username": "alice", "password": "…", "domain": ""}
+```
+
+- `username` (non-empty string) and `password` (string) are required. `domain` is optional, and unknown fields are ignored.
+- `401` or `403` means the user's session with the front end has ended. The page shows "Your sign-in session has expired. Reopen this page to sign in again." and does not show the form or retry.
+- Anything else (a network error, no response within 10 seconds, a redirect, any other status, a body that isn't JSON or lacks the fields) means the provider is unavailable. The page switches to the normal login form with a notice.
+
+The request is sent with `credentials: 'same-origin'`, `cache: 'no-store'` and `redirect: 'error'`, so a redirect counts as unavailable rather than being followed.
+
+### Provider responsibilities
+
+The provider is your code, not part of IronBridge. It should:
+
+- authenticate the caller, for example by session cookie or a header added by the front end;
+- accept only `POST` with `X-IronBridge-Request: credentials`, and allow no cross-origin access through CORS. The custom header forces a CORS preflight for any cross-site request, and refusing it stops other sites from triggering the endpoint;
+- send `Cache-Control: no-store`;
+- never log the credentials it returns;
+- preferably return short-lived or single-use credentials (see below).
+
+### When credentials are fetched, and fallback
+
+- **Connect:** clicking Connect does the steps that need the click first (window-management permission for multi-monitor, fullscreen, the clipboard permission prompt), then fetches credentials, then connects. Fetching at connect time rather than on page load means short-lived credentials don't expire while the page sits open.
+- **Reconnect:** every automatic reconnect attempt fetches fresh credentials, because the page never keeps the password from a provider. A `401`/`403` stops reconnecting with the session-expired message. An unavailable provider counts as one failed attempt, and the normal backoff continues.
+- **Rejected credentials:** if the RDP host rejects the credentials (an NLA/CredSSP sign-in failure), the page fetches new ones and retries exactly once. This covers providers that rotate a password per connection and two tabs racing for one single-use credential. If the retry also fails, the page switches to the manual form with "Automatic sign-in failed".
+- **No loops:** after a fallback to the manual form, that page stays in manual mode until it's reloaded.
+
+Server redirection (for example GNOME Remote Desktop's Remote Login hand-off) is unchanged: it uses the redirect's own credentials, not the provider's.
+
+### Autoconnect caveats
+
+`--credentials-autoconnect` connects once per page load with no click, so browser features that need a user gesture are skipped for that connection:
+
+- it isn't fullscreen (use the toolbar's fullscreen button);
+- it is single-monitor, because the window-management prompt and the secondary windows need a click;
+- the clipboard permission prompt isn't shown (the paste-key path still works).
+
+After a disconnect, the Connect button behaves normally, including the gesture-dependent features.
+
+### Security considerations
+
+- **The credentials reach the browser by design.** The RDP client, including NLA/CredSSP, runs in the browser as WebAssembly, so the browser has to hold the password. Prefer short-lived or single-use credentials, so anything recovered from the browser later is useless.
+- IronBridge fetches credentials per connect and keeps them only for that connect. It never writes them to `localStorage`, `sessionStorage` or the URL, and never logs them to the console. The username isn't cached for the next visit either, unlike manual sign-ins.
+- Same-origin only, checked when the server starts and again in the browser. The custom header blocks cross-site triggering as long as the provider allows no CORS.
+- Run IronBridge with `--bind 127.0.0.1` behind the authenticating front end, so the relay and the provider can't be reached around it.
+- In development mode (`--web-dir`) the server injects no settings into the page, the same as for the other `IB_*` options. Test the provider against the embedded assets.
+
+## Changelog
+
+### v1.6.0
+
+- New: single sign-on through an external credentials provider (`--credentials-url`, `--credentials-autoconnect`); see [Single sign-on with an external credentials provider](#single-sign-on-with-an-external-credentials-provider).
+- New: `--bind` / `IB_BIND` to choose the listen address (default `0.0.0.0`, as before).
+- All new options are off by default. Without them, behaviour is unchanged.
+
 ## Features
 
 - RemoteFX, RFX-Progressive and H.264/AVC420 graphics decoded in the browser
