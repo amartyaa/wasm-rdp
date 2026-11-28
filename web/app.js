@@ -173,6 +173,12 @@ async function loadWasm() {
             ? 'Unavailable: your browser lacks the Window Management API (use Chrome/Edge).'
             : 'Unavailable: requires a secure context (HTTPS). Windows hosts only.';
     }
+
+    // --credentials-autoconnect: connect without waiting for a click. Runs once
+    // per page load; after a disconnect the Connect button works as usual.
+    if (wasm && providerActive && credentialsAutoconnect) {
+        startConnect({ userGesture: false });
+    }
 }
 
 // ── DOM Elements ─────────────────────────────────────────
@@ -724,8 +730,16 @@ function fallBackToManualLogin(msg) {
 }
 
 // ── Connect Flow ─────────────────────────────────────────
-loginForm.addEventListener('submit', async (e) => {
+loginForm.addEventListener('submit', (e) => {
     e.preventDefault();
+    startConnect({ userGesture: true });
+});
+
+// userGesture: false for --credentials-autoconnect on page load. There is no
+// click then, so the steps that need user activation (window-management
+// permission, fullscreen, clipboard-read prompt, multi-monitor popups) are
+// skipped instead of failing.
+async function startConnect({ userGesture }) {
     if (!wasm) {
         showError('WASM module not loaded yet');
         return;
@@ -747,7 +761,11 @@ loginForm.addEventListener('submit', async (e) => {
     showLoginNotice('');
     // Ask for clipboard-read on every connect until it is granted (requests
     // need the click's user activation, so this can't wait for the session).
-    initClipboardRead().then(requestClipboardRead);
+    if (userGesture) {
+        initClipboardRead().then(requestClipboardRead);
+    } else {
+        initClipboardRead();
+    }
     flapCount = 0; // fresh user-initiated connect — clean slate for flap detection
 
     try {
@@ -755,7 +773,7 @@ loginForm.addEventListener('submit', async (e) => {
         // transient activation is still valid — getScreenDetails() needs it to
         // prompt for the window-management permission the first time. Doing this
         // after an await (fullscreen/connect) throws NotAllowedError.
-        if (multimonEnabled && multimonSupported()) {
+        if (userGesture && multimonEnabled && multimonSupported()) {
             try {
                 await ensureScreenDetails();
             } catch (err) {
@@ -765,7 +783,7 @@ loginForm.addEventListener('submit', async (e) => {
 
         // Pre-connect fullscreen. Skipped when already fullscreen (dimensions
         // are correct then, and nothing would change to wait for).
-        if (fullscreenCheckbox.checked && !document.fullscreenElement) {
+        if (userGesture && fullscreenCheckbox.checked && !document.fullscreenElement) {
             const before = `${window.innerWidth}x${window.innerHeight}`;
             try {
                 await document.documentElement.requestFullscreen();
@@ -776,7 +794,7 @@ loginForm.addEventListener('submit', async (e) => {
         }
 
         if (useProvider) {
-            await connectWithProvider();
+            await connectWithProvider({ userGesture });
         } else {
             await doConnect(username, password, domain);
         }
@@ -800,7 +818,7 @@ loginForm.addEventListener('submit', async (e) => {
             document.exitFullscreen().catch(() => {});
         }
     }
-});
+}
 
 // Populate + reveal the Application picker when the server enabled RemoteApp.
 function initRailPicker() {
@@ -900,15 +918,19 @@ function applyCanvasDpr(dpr) {
 
 // opts.provider: the credentials came from the credentials provider, so they
 // are neither cached in localStorage nor kept for reconnect.
+// opts.userGesture === false (autoconnect): single monitor, since the
+// window-management prompt and the secondary popups need a click.
 async function doConnect(username, password, domain, opts = {}) {
     const provider = opts.provider === true;
+    const userGesture = opts.userGesture !== false;
+    const useMultimon = userGesture && multimonEnabled && multimonSupported();
     // High-DPI (opt-in, single-monitor only): request the framebuffer at the
     // display's pixel density so remote text is crisp, then CSS-downscale the
     // canvas to logical size (applyCanvasDpr). Capped at 2x to bound decode/
     // bandwidth on the GPU-less charter targets. Mouse coords already scale by
     // backing/CSS in attachCanvasMouse, so input needs no extra work. dpr=1
     // keeps today's behavior byte-identical.
-    const dpr = (advHidpi && !(multimonEnabled && multimonSupported()))
+    const dpr = (advHidpi && !useMultimon)
         ? Math.min(2, window.devicePixelRatio || 1) : 1;
     sessionDpr = dpr;
     const width = Math.round(window.innerWidth * dpr);
@@ -936,7 +958,7 @@ async function doConnect(username, password, domain, opts = {}) {
     // and open the secondary-display popups now (close to the connect gesture, to
     // avoid popup blocking). Falls back to single-monitor otherwise.
     let monitorBuild = null;
-    if (multimonEnabled && multimonSupported()) {
+    if (useMultimon) {
         try {
             monitorBuild = await buildMonitorLayout();
         } catch (e) {
@@ -973,7 +995,7 @@ async function doConnect(username, password, domain, opts = {}) {
 
     // Store credentials in-memory for reconnection. Provider credentials may
     // be single-use, so reconnect fetches fresh ones instead.
-    savedCredentials = provider ? { provider: true } : { username, password, domain };
+    savedCredentials = provider ? { provider: true, userGesture } : { username, password, domain };
     password = null;
     isUserDisconnect = false;
     reconnectAttempt = 0;
@@ -2076,7 +2098,7 @@ async function attemptReconnect() {
             lastFrameTimestamp = 0;
 
             if (savedCredentials.provider) {
-                await connectWithProvider();
+                await connectWithProvider({ userGesture: savedCredentials.userGesture });
             } else {
                 const { username, password, domain } = savedCredentials;
                 await doConnect(username, password, domain);
