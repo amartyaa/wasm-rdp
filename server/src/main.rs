@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 use tower::Layer;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 /// Embedded web assets (compiled into the binary).
 #[derive(Embed)]
@@ -86,6 +86,20 @@ struct Args {
     #[arg(long, env = "IB_REMOTE_APPS_FILE")]
     apps_file: Option<PathBuf>,
 
+    /// Same-origin relative URL (e.g. `credentials` or `/api/rdp-credentials`)
+    /// that the web client POSTs to for `{username, password, domain?}` right
+    /// before each connect and reconnect, instead of showing the login form.
+    /// Must be a relative path: no scheme, no leading `//`, no `\`, `#`,
+    /// whitespace or control characters, at most 512 characters.
+    /// Default: off. Also via IB_CREDENTIALS_URL (CLI wins).
+    #[arg(long, env = "IB_CREDENTIALS_URL")]
+    credentials_url: Option<String>,
+
+    /// With --credentials-url, connect as soon as the page loads, without a
+    /// click. Default: disabled. Also via IB_CREDENTIALS_AUTOCONNECT (CLI wins).
+    #[arg(long, default_value_t = false, env = "IB_CREDENTIALS_AUTOCONNECT")]
+    credentials_autoconnect: bool,
+
     /// Print version
     #[arg(short = 'v', short_alias = 'V', long = "version", action = clap::ArgAction::Version)]
     version: (),
@@ -104,6 +118,43 @@ struct AppConfig {
     remote_apps: Vec<String>,
     /// Live catalog file, read per request (see `load_remote_apps`).
     apps_file: PathBuf,
+    /// Validated same-origin path the web client fetches RDP credentials from
+    /// (`window.__IB_CREDENTIALS_URL`). `None` keeps the normal login form.
+    credentials_url: Option<String>,
+    /// Connect on page load (`window.__IB_CREDENTIALS_AUTOCONNECT`). Only
+    /// meaningful with `credentials_url`.
+    credentials_autoconnect: bool,
+}
+
+/// Longest `--credentials-url` accepted.
+const MAX_CREDENTIALS_URL_LEN: usize = 512;
+
+/// Accept only a relative, same-origin path for `--credentials-url`, so the
+/// browser can never be pointed at another host (or a `javascript:` URL) to
+/// fetch credentials from. The client re-checks the resolved origin at runtime.
+fn validate_credentials_url(url: &str) -> Result<(), &'static str> {
+    if url.is_empty() {
+        return Err("it is empty");
+    }
+    if url.len() > MAX_CREDENTIALS_URL_LEN {
+        return Err("it is longer than 512 characters");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("it contains whitespace or control characters");
+    }
+    if url.contains('\\') {
+        return Err("it contains a backslash");
+    }
+    if url.contains('#') {
+        return Err("it contains '#'");
+    }
+    if url.starts_with("//") {
+        return Err("it starts with '//', which can point to another host");
+    }
+    if url.split('/').next().is_some_and(|first| first.contains(':')) {
+        return Err("it has a scheme; only a relative path on this server is allowed");
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -144,6 +195,31 @@ async fn run_server(args: Args) {
         enable_remote_app: args.enable_remote_app,
         remote_apps: args.apps.clone(),
         apps_file,
+        credentials_url: None,
+        credentials_autoconnect: false,
+    };
+    let config = match args.credentials_url.as_deref() {
+        None | Some("") => {
+            if args.credentials_autoconnect {
+                warn!("--credentials-autoconnect has no effect without --credentials-url");
+            }
+            config
+        }
+        Some(url) => {
+            if let Err(why) = validate_credentials_url(url) {
+                error!("Refusing to start: --credentials-url / IB_CREDENTIALS_URL must be a relative path on this server, but {why}");
+                std::process::exit(2);
+            }
+            info!(
+                "Credentials provider: {url} (autoconnect {})",
+                if args.credentials_autoconnect { "on" } else { "off" }
+            );
+            AppConfig {
+                credentials_url: Some(url.to_string()),
+                credentials_autoconnect: args.credentials_autoconnect,
+                ..config
+            }
+        }
     };
 
     if let Some(name) = &config.app_name {
@@ -249,6 +325,47 @@ fn remote_apps_json(entries: &[String]) -> String {
     format!("[{}]", items.join(","))
 }
 
+/// The feature-flag globals injected into index.html, as one line of JS.
+fn index_globals(config: &AppConfig) -> String {
+    let ver = env!("APP_VERSION").replace('\\', "\\\\").replace('"', "\\\"");
+    let mut vars = format!(
+        r#"window.__IB_VERSION="{ver}";window.__IB_TEXT_CLIPBOARD={};window.__IB_FILE_CLIPBOARD={};"#,
+        config.enable_text_clipboard,
+        config.enable_file_clipboard,
+    );
+    if let Some(name) = &config.app_name {
+        let safe = name.replace('\\', "\\\\").replace('"', "\\\"");
+        vars.push_str(&format!(r#"window.__APP_NAME="{safe}";"#));
+    }
+    // Live catalog: read remote-apps.txt per request so publishing
+    // needs no flags or restart (falls back to CLI/env entries).
+    let (enable_remote_app, remote_apps) = load_remote_apps(config);
+    vars.push_str(&format!("window.__IB_REMOTE_APP={};", enable_remote_app));
+    vars.push_str(&format!(
+        "window.__IB_REMOTE_APPS={};",
+        remote_apps_json(&remote_apps)
+    ));
+    // Credentials provider globals only exist when the option is set, so
+    // without it the injected script is unchanged.
+    if let Some(url) = &config.credentials_url {
+        vars.push_str(&format!(
+            "window.__IB_CREDENTIALS_URL={};window.__IB_CREDENTIALS_AUTOCONNECT={};",
+            script_string_literal(url),
+            config.credentials_autoconnect,
+        ));
+    }
+    vars
+}
+
+/// A JS string literal that is safe inside an inline `<script>`: serde_json
+/// escapes quotes, backslashes and control characters, and every `<` becomes
+/// `\u003c` so the value can never form `</script>` or `<!--`.
+fn script_string_literal(s: &str) -> String {
+    serde_json::to_string(s)
+        .expect("a string always serialises")
+        .replace('<', "\\u003c")
+}
+
 /// Quoted hex of the embedded file's sha256, used as the asset's ETag.
 fn etag_for(content: &rust_embed::EmbeddedFile) -> String {
     use std::fmt::Write;
@@ -305,25 +422,7 @@ async fn embedded_handler(
             // runtime without a rebuild. All other assets are served verbatim.
             let body = if path == "index.html" {
                 if let Ok(html) = std::str::from_utf8(&content.data) {
-                    let ver = env!("APP_VERSION").replace('\\', "\\\\").replace('"', "\\\"");
-                    let mut vars = format!(
-                        r#"window.__IB_VERSION="{ver}";window.__IB_TEXT_CLIPBOARD={};window.__IB_FILE_CLIPBOARD={};"#,
-                        config.enable_text_clipboard,
-                        config.enable_file_clipboard,
-                    );
-                    if let Some(name) = &config.app_name {
-                        let safe = name.replace('\\', "\\\\").replace('"', "\\\"");
-                        vars.push_str(&format!(r#"window.__APP_NAME="{safe}";"#));
-                    }
-                    // Live catalog: read remote-apps.txt per request so publishing
-                    // needs no flags or restart (falls back to CLI/env entries).
-                    let (enable_remote_app, remote_apps) = load_remote_apps(&config);
-                    vars.push_str(&format!("window.__IB_REMOTE_APP={};", enable_remote_app));
-                    vars.push_str(&format!(
-                        "window.__IB_REMOTE_APPS={};",
-                        remote_apps_json(&remote_apps)
-                    ));
-                    let script = format!("<script>{vars}</script>");
+                    let script = format!("<script>{}</script>", index_globals(&config));
                     let patched = html.replace("</head>", &format!("{script}</head>"));
                     Body::from(patched.into_bytes())
                 } else {
@@ -654,5 +753,98 @@ mod tests {
         assert_eq!(parse(&["--bind", "127.0.0.1"]).bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(parse(&["--bind", "::1"]).bind, "::1".parse::<IpAddr>().unwrap());
         assert!(Args::try_parse_from(["ironbridge", "--bind", "localhost"]).is_err());
+    }
+
+    #[test]
+    fn credentials_url_accepts_relative_paths() {
+        for url in [
+            "credentials",
+            "./credentials",
+            "../auth/rdp",
+            "/api/rdp-credentials",
+            "/api/rdp?target=a:b",
+            "creds%2Fx",
+            &"a".repeat(MAX_CREDENTIALS_URL_LEN),
+        ] {
+            assert_eq!(validate_credentials_url(url), Ok(()), "{url:?} should be accepted");
+        }
+    }
+
+    #[test]
+    fn credentials_url_rejects_anything_that_could_leave_the_origin() {
+        for url in [
+            "",
+            "https://evil.example/creds",
+            "javascript:alert(1)",
+            "HTTP:/evil",
+            "//evil.example/creds",
+            "/\\evil.example",
+            "a\\b",
+            "creds\n",
+            "creds\r\nX-Injected: 1",
+            "cre\u{0}ds",
+            "cre ds",
+            "creds\u{2028}",
+            "creds#frag",
+            &"a".repeat(MAX_CREDENTIALS_URL_LEN + 1),
+        ] {
+            assert!(validate_credentials_url(url).is_err(), "{url:?} should be rejected");
+        }
+    }
+
+    fn test_config() -> AppConfig {
+        AppConfig {
+            rdp_target: "localhost:3389".into(),
+            app_name: None,
+            enable_text_clipboard: false,
+            enable_file_clipboard: false,
+            enable_remote_app: false,
+            remote_apps: Vec::new(),
+            apps_file: PathBuf::from("/nonexistent/ironbridge-test/remote-apps.txt"),
+            credentials_url: None,
+            credentials_autoconnect: false,
+        }
+    }
+
+    #[test]
+    fn index_globals_unchanged_without_credentials_url() {
+        let ver = env!("APP_VERSION").replace('\\', "\\\\").replace('"', "\\\"");
+        let expected = format!(
+            r#"window.__IB_VERSION="{ver}";window.__IB_TEXT_CLIPBOARD=false;window.__IB_FILE_CLIPBOARD=false;window.__IB_REMOTE_APP=false;window.__IB_REMOTE_APPS=[];"#
+        );
+        assert_eq!(index_globals(&test_config()), expected);
+        // Autoconnect alone injects nothing either.
+        let config = AppConfig { credentials_autoconnect: true, ..test_config() };
+        assert_eq!(index_globals(&config), expected);
+    }
+
+    #[test]
+    fn index_globals_carry_credentials_settings() {
+        let config = AppConfig {
+            credentials_url: Some("/api/rdp-credentials".into()),
+            credentials_autoconnect: true,
+            ..test_config()
+        };
+        assert!(index_globals(&config).ends_with(
+            r#"window.__IB_CREDENTIALS_URL="/api/rdp-credentials";window.__IB_CREDENTIALS_AUTOCONNECT=true;"#
+        ));
+    }
+
+    #[test]
+    fn credentials_url_cannot_break_out_of_the_script_element() {
+        // Bypasses startup validation on purpose: the serialisation must be
+        // safe on its own.
+        let hostile = "x\"</script><script>alert(1)</script><!--\n\u{2028}\\";
+        let literal = script_string_literal(hostile);
+        assert!(!literal.contains('<'), "{literal}");
+        assert!(!literal.contains('\n'), "{literal}");
+        assert!(literal.starts_with('"') && literal.ends_with('"'));
+        // Still a faithful JSON (and so JS) string literal of the input.
+        assert_eq!(serde_json::from_str::<String>(&literal).unwrap(), hostile);
+
+        let config = AppConfig { credentials_url: Some(hostile.into()), ..test_config() };
+        let script = format!("<script>{}</script>", index_globals(&config));
+        assert_eq!(script.matches("</script").count(), 1);
+        assert!(!script.contains("<!--"));
     }
 }
