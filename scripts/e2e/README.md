@@ -20,6 +20,17 @@ node toolbar.js http://localhost:8092 <user> <pass>
 node fshint.js   http://localhost:8092 <user> <pass>
 ```
 
+`provider.js` starts its own servers, so give it the binary instead of a URL:
+
+```bash
+node provider.js ../../target/debug/server <host>:3389 --creds=<account.json>
+```
+
+`<account.json>` is `{"username": "...", "password": "...", "domain": ""}`
+(or set `IB_E2E_USER` / `IB_E2E_PASS` / `IB_E2E_DOMAIN`). Without an account
+the cases that need a real sign-in are reported as SKIP. It runs headless;
+`HEADFUL=1` shows the browser and `--only=<text>` runs matching scenarios.
+
 `CHROME=/path/to/chrome` overrides the browser location.
 
 ## What each script is for
@@ -36,8 +47,9 @@ node fshint.js   http://localhost:8092 <user> <pass>
 | `toolbar.js` | Toolbar drag/pin/hide, the one-time hint, and that dragging sends no mouse input to the session |
 | `altcapture.js` | Whether Keyboard Lock really captures a **real** OS-level Alt+Tab (see the caveat below) |
 | `fshint.js` | The one-time fullscreen-shortcuts hint — shown once, dismissible, never comes back |
+| `provider.js` | `--credentials-url` against a mock provider behind a same-origin front proxy: option off, request shape (POST, custom header, same-origin cookies), 200 sign-in with nothing stored, 404/500/bad JSON/redirect/timeout → form, 401/403 → expired with no loop, autoconnect, reconnect re-fetching, the single sign-in retry, `?login=manual`, startup URL validation, env/CLI precedence, `--bind`, and injection escaping |
 
-Results land in `e2e-<label>.json` plus a console log dump and a final
+Results land in `e2e-<label>.json` (`e2e-provider.json` for `provider.js`) plus a console log dump and a final
 screenshot. A non-zero exit means at least one check failed.
 
 ## Target notes
