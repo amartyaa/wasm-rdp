@@ -31,6 +31,14 @@ node provider.js ../../target/debug/server <host>:3389 --creds=<account.json>
 the cases that need a real sign-in are reported as SKIP. It runs headless;
 `HEADFUL=1` shows the browser and `--only=<text>` runs matching scenarios.
 
+xrdp has no NLA: it accepts any password at the protocol level and reports a
+failed login inside the session, so a wrong password never reaches the client
+as a sign-in error. For the single-retry case the front proxy therefore wraps
+`/pkg/wasm.js` so that `connect()` throws a CredSSP logon failure for a
+password ending in `-wrong`; the correct password still goes through the real
+WASM module to the real host. The script also records, as an informational
+line, what the real host did with a wrong password.
+
 `CHROME=/path/to/chrome` overrides the browser location.
 
 ## What each script is for

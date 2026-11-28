@@ -104,16 +104,42 @@ async function startServer(args, { env = {}, bind = '127.0.0.1' } = {}) {
 }
 
 // ---- front proxy with the mock provider ------------------------------------
-// provider.respond(req, n) returns { status, body, headers, delayMs }, where
+// front.respond(req, n) returns { status, body, headers, delayMs }, where
 // n counts provider requests from 1. Everything else goes to IronBridge.
-async function startFront(ibPort) {
+//
+// front.rejectSuffix stands in for an NLA host rejecting a password: the
+// page's /pkg/wasm.js becomes a wrapper whose connect() throws the CredSSP
+// logon failure (0xc000006d) for a password ending in that suffix and
+// otherwise calls the real module, so the right password still signs in to
+// the real host. Needed because xrdp has no NLA: it accepts any password at
+// the protocol level and reports a failed login inside the session.
+const WASM_WRAPPER = (suffix) => `import init, * as real from './wasm.real.js';
+export * from './wasm.real.js';
+export default init;
+export async function connect(...args) {
+    if (typeof args[2] === 'string' && args[2].endsWith(${JSON.stringify(suffix)})) {
+        throw new Error('CredSSP: authentication failed (simulated NLA logon failure 0xc000006d)');
+    }
+    return real.connect(...args);
+}
+`;
+async function startFront(ibPort, { respond, rejectSuffix } = {}) {
     const front = {
         requests: [],
         sockets: new Set(),
-        respond: () => ({ status: 404, body: 'no provider configured' }),
+        respond: respond || (() => ({ status: 404, body: 'no provider configured' })),
+        rejectSuffix: rejectSuffix || null,
     };
     const server = http.createServer((req, res) => {
-        const path = req.url.split('?')[0];
+        let path = req.url.split('?')[0];
+        if (front.rejectSuffix && path === '/pkg/wasm.js') {
+            res.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' });
+            res.end(WASM_WRAPPER(front.rejectSuffix));
+            return;
+        }
+        if (front.rejectSuffix && path === '/pkg/wasm.real.js') {
+            path = req.url = '/pkg/wasm.js';
+        }
         if (path === PROVIDER_PATH) {
             front.requests.push({ method: req.method, headers: req.headers, at: Date.now() });
             const r = front.respond(req, front.requests.length) || { status: 500 };
@@ -218,10 +244,12 @@ const painted = (page) => page.evaluate(() => {
 });
 
 // ---- scenario plumbing -----------------------------------------------------
-async function withSetup({ args = [], target = DEAD_TARGET, path = '' }, fn) {
+// respond / rejectSuffix are set on the front proxy before the page loads
+// (autoconnect fetches during load).
+async function withSetup({ args = [], target = DEAD_TARGET, path = '', respond, rejectSuffix }, fn) {
     const ib = await startServer(['--rdp-target', target].concat(args));
     if (ib.exited) throw new Error(`server exited: ${ib.output}`);
-    const front = await startFront(ib.port);
+    const front = await startFront(ib.port, { respond, rejectSuffix });
     let pg;
     try {
         pg = await openPage(front.url + path);
@@ -462,10 +490,10 @@ scenario('2. provider 200 → connects, nothing stored', async () => {
 }, { login: true });
 
 scenario('5b. autoconnect → connects on load', async () => {
-    await withSetup({ args: providerArgs.concat('--credentials-autoconnect'), target: RDP_TARGET }, async ({ front, page, logs }) => {
-        front.respond = () => ({ status: 200, body: accountBody() });
-        // The provider responds 200 from the start, so the load-time fetch connects.
+    const respond = () => ({ status: 200, body: accountBody() });
+    await withSetup({ args: providerArgs.concat('--credentials-autoconnect'), target: RDP_TARGET, respond }, async ({ front, page, logs }) => {
         check(await waitFor(() => painted(page), 30000), 'connected with no click');
+        check(front.requests.length === 1, 'one provider request', `${front.requests.length}`);
         const st = await state(page);
         check(st.calls.fullscreen === 0 && st.calls.screenDetails === 0 && st.calls.clipboardRead === 0,
             'fullscreen not requested', JSON.stringify(st.calls));
@@ -509,24 +537,43 @@ scenario('6. reconnect re-fetches (single-use credentials)', async () => {
 }, { login: true });
 
 scenario('7. sign-in rejected → one retry, then form', async () => {
-    const wrong = () => ({ ...accountBody(), password: ACCOUNT.password + '-wrong' });
-    await withSetup({ args: providerArgs, target: RDP_TARGET }, async ({ front, page }) => {
-        front.respond = (_req, n) => ({ status: 200, body: n === 1 ? wrong() : accountBody() });
+    const SUFFIX = '-wrong';
+    const wrong = () => ({ ...accountBody(), password: ACCOUNT.password + SUFFIX });
+
+    // What the real host does with a wrong password, for the record: an NLA
+    // host fails the connect; xrdp connects and shows its own login failure.
+    await withSetup({ args: providerArgs, target: RDP_TARGET, respond: () => ({ status: 200, body: wrong() }) },
+        async ({ front, page }) => {
+            await clickConnect(page);
+            const outcome = await waitFor(async () => {
+                const s = await state(page);
+                if (s.notice || s.error) return 'rejected at sign-in';
+                return (await painted(page)) ? 'connected (host reports the failure in-session)' : null;
+            }, 30000);
+            ok('real host, wrong password (informational)', `${outcome || 'no outcome'}; ${front.requests.length} provider request(s)`);
+        });
+
+    // Simulated NLA rejection (see WASM_WRAPPER): first credential rejected,
+    // the re-fetched one accepted by the real host.
+    await withSetup({
+        args: providerArgs, target: RDP_TARGET, rejectSuffix: SUFFIX,
+        respond: (_req, n) => ({ status: 200, body: n === 1 ? wrong() : accountBody() }),
+    }, async ({ front, page }) => {
         await clickConnect(page);
         const connected = await waitFor(() => painted(page), 45000);
-        const errText = (await state(page)).error;
-        if (!connected && !errText) {
-            bad('first rejected, second accepted → connects', 'neither connected nor an error');
-            return;
-        }
+        const st = await state(page);
         check(connected && front.requests.length === 2, 'first rejected, second accepted → connects',
-            `${front.requests.length} requests${errText ? `, error: ${errText}` : ''}`);
+            `${front.requests.length} requests${st.error ? `, error: ${st.error}` : ''}`);
     });
-    await withSetup({ args: providerArgs, target: RDP_TARGET }, async ({ front, page }) => {
-        front.respond = () => ({ status: 200, body: wrong() });
+
+    // Both rejected: manual form after exactly two provider requests.
+    await withSetup({
+        args: providerArgs, target: RDP_TARGET, rejectSuffix: SUFFIX,
+        respond: () => ({ status: 200, body: wrong() }),
+    }, async ({ front, page }) => {
         await clickConnect(page);
-        const st = await waitFor(async () => { const s = await state(page); return s.notice || s.error ? s : null; }, 45000);
-        check(st && st.notice.includes(MSG_FAILED) && st.formFields,
+        const st = await waitFor(async () => { const s = await state(page); return s.notice || s.error ? s : null; }, 30000);
+        check(st && st.notice.includes(MSG_FAILED) && st.formFields && !st.manualLink,
             'both rejected → manual form', st ? (st.notice || st.error) : 'nothing shown');
         await sleep(2000);
         check(front.requests.length === 2, 'both rejected → exactly 2 provider requests', `${front.requests.length}`);
