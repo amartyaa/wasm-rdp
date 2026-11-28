@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
 use axum::Router;
@@ -28,6 +28,12 @@ struct Args {
     /// Port to listen on
     #[arg(long, default_value = "8080")]
     port: u16,
+
+    /// IP address to listen on. Use 127.0.0.1 when IronBridge sits behind a
+    /// reverse proxy on the same machine. Default: 0.0.0.0 (all IPv4 interfaces).
+    /// Also via IB_BIND (CLI wins).
+    #[arg(long, env = "IB_BIND", default_value_t = IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+    bind: IpAddr,
 
     /// Base URL path (e.g. "/rdp")
     #[arg(long, default_value = "/")]
@@ -197,7 +203,7 @@ async fn run_server(args: Args) {
         }
     };
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], args.port));
+    let addr = SocketAddr::new(args.bind, args.port);
     info!("IronBridge listening on http://{addr}{}/", if base.is_empty() { "" } else { &base });
     info!("RDP target: {}", args.rdp_target);
 
@@ -624,4 +630,29 @@ fn run_as_windows_service() {
 
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
         .expect("Failed to start service dispatcher");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Args {
+        let mut argv = vec!["ironbridge"];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv).expect("args should parse")
+    }
+
+    #[test]
+    fn bind_defaults_to_all_ipv4_interfaces() {
+        // SAFETY: tests touching IB_BIND run in this one test only.
+        unsafe { std::env::remove_var("IB_BIND") };
+        assert_eq!(parse(&[]).bind, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+
+    #[test]
+    fn bind_accepts_ipv4_and_ipv6_and_rejects_garbage() {
+        assert_eq!(parse(&["--bind", "127.0.0.1"]).bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(parse(&["--bind", "::1"]).bind, "::1".parse::<IpAddr>().unwrap());
+        assert!(Args::try_parse_from(["ironbridge", "--bind", "localhost"]).is_err());
+    }
 }
