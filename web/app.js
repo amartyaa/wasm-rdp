@@ -597,6 +597,7 @@ const SCANCODE_MAP = {
 const PROVIDER_TIMEOUT_MS = 10000;
 const MSG_PROVIDER_EXPIRED = 'Your sign-in session has expired. Reopen this page to sign in again.';
 const MSG_PROVIDER_UNAVAILABLE = "Automatic sign-in isn't available. Sign in manually.";
+const MSG_PROVIDER_REJECTED = 'Automatic sign-in failed. Sign in manually.';
 
 // 401/403 from the provider: the user's session with it has ended.
 class ProviderAuthError extends Error {
@@ -611,6 +612,15 @@ class ProviderUnavailableError extends Error {
     constructor(reason) {
         super(`credentials provider unavailable: ${reason}`);
         this.name = 'ProviderUnavailableError';
+    }
+}
+
+// The host rejected provider credentials twice in a row.
+class ProviderSignInError extends Error {
+    constructor(cause) {
+        super('the host rejected the provider credentials');
+        this.name = 'ProviderSignInError';
+        this.cause = cause;
     }
 }
 
@@ -662,15 +672,27 @@ async function fetchProviderCredentials() {
     return { username: body.username, password: body.password, domain: domain || '' };
 }
 
-// Fetch credentials and connect. Drops our references to them afterwards
-// (best effort: JS can't guarantee the strings are wiped).
+// Fetch credentials and connect. If the host rejects them, fetch fresh ones
+// and retry exactly once: covers providers that rotate a password per
+// connection and two tabs racing for one single-use credential. Drops our
+// references to the credentials afterwards (best effort: JS can't guarantee
+// the strings are wiped).
 async function connectWithProvider(opts) {
-    let creds = await fetchProviderCredentials();
-    try {
-        await doConnect(creds.username, creds.password, creds.domain, { provider: true, ...opts });
-    } finally {
-        creds.password = '';
-        creds = null;
+    for (let attempt = 1; ; attempt++) {
+        let creds = await fetchProviderCredentials();
+        try {
+            await doConnect(creds.username, creds.password, creds.domain, { provider: true, ...opts });
+            return;
+        } catch (err) {
+            if (!isSignInFailure(err)) throw err;
+            if (attempt >= 2) throw new ProviderSignInError(err);
+            console.warn('[provider] sign-in rejected; fetching fresh credentials and retrying once');
+            // doConnect may have opened multi-monitor popups before failing.
+            teardownMonitorWindows();
+        } finally {
+            creds.password = '';
+            creds = null;
+        }
     }
 }
 
@@ -765,6 +787,8 @@ loginForm.addEventListener('submit', async (e) => {
             showError(MSG_PROVIDER_EXPIRED);
         } else if (err instanceof ProviderUnavailableError) {
             fallBackToManualLogin(MSG_PROVIDER_UNAVAILABLE);
+        } else if (err instanceof ProviderSignInError) {
+            fallBackToManualLogin(MSG_PROVIDER_REJECTED);
         } else {
             showError(friendlyError(err));
         }
@@ -1074,6 +1098,15 @@ function showError(msg) {
     loginError.hidden = false;
 }
 
+// Authentication / NLA (CredSSP) failure — almost always wrong credentials.
+function isSignInFailure(err) {
+    const s = String(err && err.message ? err.message : err).toLowerCase();
+    return s.includes('credssp') || s.includes('earlyuserauth') ||
+        s.includes('logon') || s.includes('0xc000006d') ||
+        s.includes('access denied') || s.includes('access is denied') ||
+        s.includes('authentication');
+}
+
 // Map a raw WASM/connection error into a friendly, actionable message.
 // The raw error is still logged to the console for debugging.
 function friendlyError(err) {
@@ -1084,11 +1117,7 @@ function friendlyError(err) {
     if (s.includes('does not support remoteapp')) {
         return "This host doesn't support RemoteApp — connect with the Application set to Full desktop.";
     }
-    // Authentication / NLA (CredSSP) failure — almost always wrong credentials.
-    if (s.includes('credssp') || s.includes('earlyuserauth') ||
-        s.includes('logon') || s.includes('0xc000006d') ||
-        s.includes('access denied') || s.includes('access is denied') ||
-        s.includes('authentication')) {
+    if (isSignInFailure(err)) {
         return 'Sign-in failed — are you sure the username and password are correct?';
     }
     // Couldn't reach the proxy / host.
@@ -2060,6 +2089,14 @@ async function attemptReconnect() {
                 savedCredentials = null;
                 cleanupSession();
                 showError(MSG_PROVIDER_EXPIRED);
+                return;
+            }
+            if (err instanceof ProviderSignInError) {
+                // Fresh credentials were rejected too: more attempts won't help.
+                cancelReconnect();
+                savedCredentials = null;
+                cleanupSession();
+                fallBackToManualLogin(MSG_PROVIDER_REJECTED);
                 return;
             }
             // ProviderUnavailableError counts as a failed attempt (backoff).
