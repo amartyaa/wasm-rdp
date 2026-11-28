@@ -388,6 +388,36 @@ html, body {
     font-size: 0.82rem;
 }
 
+/* ── Credentials provider mode (--credentials-url) ───── */
+/* The username/password/domain fields are hidden while credentials come from
+   the provider; every other login option stays visible. */
+.login-form-provider .cred-field {
+    display: none;
+}
+
+.login-notice {
+    margin-bottom: 16px;
+    padding: 10px 14px;
+    border-radius: var(--radius-sm);
+    background: var(--glass-bg);
+    border: 1px solid var(--glass-border);
+    color: var(--text-secondary);
+    font-size: 0.82rem;
+}
+
+.manual-login-link {
+    display: block;
+    margin-top: 14px;
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 0.8rem;
+}
+
+.manual-login-link:hover,
+.manual-login-link:focus-visible {
+    color: var(--text-primary);
+}
+
 /* ── Canvas ────────────────────────────────────────────── */
 .canvas-container {
     position: fixed;

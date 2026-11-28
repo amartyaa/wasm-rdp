@@ -93,17 +93,19 @@
                 </details>
             </div>
             <form id="login-form" autocomplete="off">
-                <div class="form-group">
+                <!-- Credentials provider mode (--credentials-url): status/fallback notice. -->
+                <p id="login-notice" class="login-notice" role="status" hidden></p>
+                <div class="form-group cred-field">
                     <label for="username">Username</label>
                     <input type="text" id="username" name="username" required autocomplete="username"
                         placeholder="user@domain">
                 </div>
-                <div class="form-group">
+                <div class="form-group cred-field">
                     <label for="password">Password</label>
                     <input type="password" id="password" name="password" required autocomplete="current-password"
                         placeholder="••••••••">
                 </div>
-                <div class="form-group">
+                <div class="form-group cred-field">
                     <label for="domain">Domain <span class="optional">(optional)</span></label>
                     <input type="text" id="domain" name="domain" autocomplete="off" placeholder="WORKGROUP">
                 </div>
@@ -129,6 +131,8 @@
                     <span class="btn-loader" hidden></span>
                 </button>
                 <div id="login-error" class="login-error" hidden></div>
+                <!-- Shown only in credentials provider mode: reloads with ?login=manual. -->
+                <a id="manual-login-link" class="manual-login-link" href="?login=manual" hidden>Sign in manually</a>
             </form>
         </div>
     </div>

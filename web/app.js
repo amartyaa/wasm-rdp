@@ -3,6 +3,15 @@ const textClipboardEnabled = window.__IB_TEXT_CLIPBOARD === true;
 const fileClipboardEnabled = window.__IB_FILE_CLIPBOARD === true;
 const remoteAppEnabled = window.__IB_REMOTE_APP === true;
 const remoteAppCatalog = Array.isArray(window.__IB_REMOTE_APPS) ? window.__IB_REMOTE_APPS : [];
+// External credentials provider (--credentials-url): off unless the server
+// injected a URL. ?login=manual always gives the normal login form.
+const credentialsUrl = typeof window.__IB_CREDENTIALS_URL === 'string' ? window.__IB_CREDENTIALS_URL : '';
+const credentialsAutoconnect = window.__IB_CREDENTIALS_AUTOCONNECT === true;
+const manualLogin = new URLSearchParams(location.search).get('login') === 'manual';
+const providerMode = credentialsUrl !== '' && !manualLogin;
+// Cleared when the page falls back to the manual form, so a failing provider
+// is asked once per user action and never in a loop.
+let providerActive = providerMode;
 
 // RemoteApp (RAIL) launch target for the current/next connection, persisted so
 // reconnect relaunches the same app. Empty ⇒ full-desktop session.
@@ -173,6 +182,8 @@ const connectBtn = document.getElementById('connect-btn');
 const btnText = connectBtn.querySelector('.btn-text');
 const btnLoader = connectBtn.querySelector('.btn-loader');
 const loginError = document.getElementById('login-error');
+const loginNotice = document.getElementById('login-notice');
+const manualLoginLink = document.getElementById('manual-login-link');
 const canvasContainer = document.getElementById('canvas-container');
 const canvas = document.getElementById('rdp-canvas');
 const railDesktop = document.getElementById('rail-desktop');
@@ -521,7 +532,7 @@ const RESIZE_ACK_TIMEOUT_MS = 5000;
 const railWindows = new Map();
 
 // ── Reconnection State ───────────────────────────────────
-let savedCredentials = null;  // { username, password, domain }
+let savedCredentials = null;  // { username, password, domain }, or { provider: true } (credentials re-fetched per attempt)
 let isUserDisconnect = false; // true when user clicks disconnect
 let reconnectAttempt = 0;
 let reconnectTimer = null;
@@ -577,6 +588,119 @@ const SCANCODE_MAP = {
     PrintScreen: [0x37, true], Pause: [0x45, false],
 };
 
+// ── External Credentials Provider ────────────────────────
+// With --credentials-url the page POSTs that same-origin URL right before each
+// connect and reconnect and signs in with the returned
+// {username, password, domain?} instead of the form. Fetching per connect (not
+// on page load) keeps short-lived, single-use credentials usable. Provider
+// credentials are never written to storage, the URL or the console.
+const PROVIDER_TIMEOUT_MS = 10000;
+const MSG_PROVIDER_EXPIRED = 'Your sign-in session has expired. Reopen this page to sign in again.';
+const MSG_PROVIDER_UNAVAILABLE = "Automatic sign-in isn't available. Sign in manually.";
+
+// 401/403 from the provider: the user's session with it has ended.
+class ProviderAuthError extends Error {
+    constructor(status) {
+        super(`credentials provider returned HTTP ${status}`);
+        this.name = 'ProviderAuthError';
+    }
+}
+
+// Anything else that stops us getting usable credentials.
+class ProviderUnavailableError extends Error {
+    constructor(reason) {
+        super(`credentials provider unavailable: ${reason}`);
+        this.name = 'ProviderUnavailableError';
+    }
+}
+
+function providerTimeoutSignal(ms) {
+    if (typeof AbortSignal.timeout === 'function') return AbortSignal.timeout(ms);
+    const ctl = new AbortController();
+    setTimeout(() => ctl.abort(), ms);
+    return ctl.signal;
+}
+
+async function fetchProviderCredentials() {
+    let url;
+    try {
+        url = new URL(credentialsUrl, location.href);
+    } catch (_) {
+        throw new ProviderUnavailableError('invalid URL');
+    }
+    // The server only accepts a relative path; check the resolved origin too.
+    if (url.origin !== location.origin) throw new ProviderUnavailableError('URL is not same-origin');
+
+    let res, body;
+    try {
+        res = await fetch(url, {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            redirect: 'error',
+            headers: { 'Accept': 'application/json', 'X-IronBridge-Request': 'credentials' },
+            signal: providerTimeoutSignal(PROVIDER_TIMEOUT_MS),
+        });
+    } catch (e) {
+        const timedOut = e && (e.name === 'TimeoutError' || e.name === 'AbortError');
+        throw new ProviderUnavailableError(timedOut ? 'timed out' : 'request failed');
+    }
+    if (res.status === 401 || res.status === 403) throw new ProviderAuthError(res.status);
+    if (!res.ok) throw new ProviderUnavailableError(`HTTP ${res.status}`);
+    try {
+        body = await res.json();
+    } catch (_) {
+        throw new ProviderUnavailableError('response is not JSON');
+    }
+    const domain = body && body.domain;
+    if (!body || typeof body !== 'object' ||
+        typeof body.username !== 'string' || body.username === '' ||
+        typeof body.password !== 'string' ||
+        (domain !== undefined && domain !== null && typeof domain !== 'string')) {
+        throw new ProviderUnavailableError('response lacks a username and password');
+    }
+    return { username: body.username, password: body.password, domain: domain || '' };
+}
+
+// Fetch credentials and connect. Drops our references to them afterwards
+// (best effort: JS can't guarantee the strings are wiped).
+async function connectWithProvider(opts) {
+    let creds = await fetchProviderCredentials();
+    try {
+        await doConnect(creds.username, creds.password, creds.domain, { provider: true, ...opts });
+    } finally {
+        creds.password = '';
+        creds = null;
+    }
+}
+
+// Provider mode hides only the username/password/domain fields; fullscreen,
+// the RemoteApp picker, settings and multi-monitor stay as they are.
+function applyLoginMode() {
+    loginForm.classList.toggle('login-form-provider', providerActive);
+    document.getElementById('username').required = !providerActive;
+    document.getElementById('password').required = !providerActive;
+    manualLoginLink.hidden = !providerActive;
+    if (providerActive) {
+        const manual = new URL(location.href);
+        manual.searchParams.set('login', 'manual');
+        manualLoginLink.href = manual.pathname + manual.search;
+    }
+}
+
+function showLoginNotice(msg) {
+    loginNotice.textContent = msg || '';
+    loginNotice.hidden = !msg;
+}
+
+// Switch this page to the normal login form for good. Never retried
+// automatically, so a broken provider can't cause a loop.
+function fallBackToManualLogin(msg) {
+    providerActive = false;
+    applyLoginMode();
+    showLoginNotice(msg);
+}
+
 // ── Connect Flow ─────────────────────────────────────────
 loginForm.addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -585,9 +709,12 @@ loginForm.addEventListener('submit', async (e) => {
         return;
     }
 
-    const username = document.getElementById('username').value;
-    const password = document.getElementById('password').value;
-    const domain = document.getElementById('domain').value || '';
+    // In provider mode the fields are hidden and ignored; the credentials are
+    // fetched below, after the steps that need this click's user activation.
+    const useProvider = providerActive;
+    const username = useProvider ? '' : document.getElementById('username').value;
+    const password = useProvider ? '' : document.getElementById('password').value;
+    const domain = useProvider ? '' : (document.getElementById('domain').value || '');
 
     // Capture the RemoteApp selection now (module-level so reconnect reuses it).
     railProgram = getRailSelection();
@@ -595,6 +722,7 @@ loginForm.addEventListener('submit', async (e) => {
 
     setConnecting(true);
     hideError();
+    showLoginNotice('');
     // Ask for clipboard-read on every connect until it is granted (requests
     // need the click's user activation, so this can't wait for the session).
     initClipboardRead().then(requestClipboardRead);
@@ -625,11 +753,21 @@ loginForm.addEventListener('submit', async (e) => {
             } catch (_) {}
         }
 
-        await doConnect(username, password, domain);
+        if (useProvider) {
+            await connectWithProvider();
+        } else {
+            await doConnect(username, password, domain);
+        }
 
     } catch (err) {
         console.error('[connect] error:', err);
-        showError(friendlyError(err));
+        if (err instanceof ProviderAuthError) {
+            showError(MSG_PROVIDER_EXPIRED);
+        } else if (err instanceof ProviderUnavailableError) {
+            fallBackToManualLogin(MSG_PROVIDER_UNAVAILABLE);
+        } else {
+            showError(friendlyError(err));
+        }
         setConnecting(false);
         // Close any secondary windows opened before the connect failed.
         teardownMonitorWindows();
@@ -736,7 +874,10 @@ function applyCanvasDpr(dpr) {
     }
 }
 
-async function doConnect(username, password, domain) {
+// opts.provider: the credentials came from the credentials provider, so they
+// are neither cached in localStorage nor kept for reconnect.
+async function doConnect(username, password, domain, opts = {}) {
+    const provider = opts.provider === true;
     // High-DPI (opt-in, single-monitor only): request the framebuffer at the
     // display's pixel density so remote text is crisp, then CSS-downscale the
     // canvas to logical size (applyCanvasDpr). Capped at 2x to bound decode/
@@ -806,8 +947,10 @@ async function doConnect(username, password, domain) {
     multimonInUse = !!monitorBuild;
     railInUse = railProgram !== '';
 
-    // Store credentials in-memory for reconnection
-    savedCredentials = { username, password, domain };
+    // Store credentials in-memory for reconnection. Provider credentials may
+    // be single-use, so reconnect fetches fresh ones instead.
+    savedCredentials = provider ? { provider: true } : { username, password, domain };
+    password = null;
     isUserDisconnect = false;
     reconnectAttempt = 0;
     connectedAt = Date.now();
@@ -820,9 +963,12 @@ async function doConnect(username, password, domain) {
     applyToolbarPos();
     maybeShowToolbarHint();
 
-    // Cache credentials for next session (not password)
-    localStorage.setItem('rdp_domain', domain);
-    localStorage.setItem('rdp_username', username);
+    // Cache credentials for next session (not password). Never for provider
+    // credentials.
+    if (!provider) {
+        localStorage.setItem('rdp_domain', domain);
+        localStorage.setItem('rdp_username', username);
+    }
 
     resBadge.textContent = `${session.width}×${session.height}`;
     negotiatedDesktop = { w: session.width, h: session.height };
@@ -1900,10 +2046,23 @@ async function attemptReconnect() {
             lastWheelTime = 0; accWheelDeltaY = 0; accWheelDeltaX = 0;
             lastFrameTimestamp = 0;
 
-            const { username, password, domain } = savedCredentials;
-            await doConnect(username, password, domain);
+            if (savedCredentials.provider) {
+                await connectWithProvider();
+            } else {
+                const { username, password, domain } = savedCredentials;
+                await doConnect(username, password, domain);
+            }
             // Success — overlay hidden by doConnect
         } catch (err) {
+            if (err instanceof ProviderAuthError) {
+                // The provider session ended: reconnecting can't succeed.
+                cancelReconnect();
+                savedCredentials = null;
+                cleanupSession();
+                showError(MSG_PROVIDER_EXPIRED);
+                return;
+            }
+            // ProviderUnavailableError counts as a failed attempt (backoff).
             console.warn(`Reconnect attempt ${reconnectAttempt} failed:`, err);
             attemptReconnect();
         }
@@ -2783,4 +2942,5 @@ window.__rdp_avc420_closed = function(surfaceId) {
 };
 
 // ── Init ─────────────────────────────────────────────────
+applyLoginMode();
 loadWasm();
